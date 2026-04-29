@@ -1,0 +1,110 @@
+# Dockerfile: LeRobot + SmolVLA + ROS2 Humble + xarm_ros2
+#
+# ROS2 (Humble) runs on Ubuntu 22.04 — the base image is ros:humble, not python:slim.
+# DDS communication works automatically when the container runs with --network host,
+# which shares the host network stack so the container sees the same ROS2 domain.
+#
+# Build (CPU):
+#   docker build -f docker/Dockerfile.xarm5_ros2 -t lerobot-xarm5-ros2 .
+#
+# Build (GPU):
+#   docker build -f docker/Dockerfile.xarm5_ros2 \
+#     --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124 \
+#     -t lerobot-xarm5-ros2-gpu .
+#
+# Run:
+#   docker run -it --rm \
+#     --network host \
+#     --privileged \
+#     -e ROS_DOMAIN_ID=0 \
+#     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
+#     lerobot-xarm5-ros2 \
+#     bash
+#
+# Inside the container, launch xarm_ros2 driver and LeRobot in separate terminals:
+#   Terminal 1 (xarm driver):
+#     ros2 launch xarm_bringup xarm5_driver.launch.py robot_ip:=192.168.1.xxx
+#
+#   Terminal 2 (LeRobot inference):
+#     python examples/tutorial/smolvla/test_smolvla_inference.py
+#
+# GPU run (add --gpus all):
+#   docker run -it --rm --gpus all --network host --privileged \
+#     -e ROS_DOMAIN_ID=0 \
+#     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
+#     lerobot-xarm5-ros2-gpu bash
+
+# ROS2 Humble = Ubuntu 22.04 — Python 3.10 included
+FROM ros:humble
+
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    MUJOCO_GL=egl \
+    # Source ROS2 automatically in every shell
+    ROS_SETUP=/opt/ros/humble/setup.bash
+
+# --------------------------------------------------------------------------- #
+# System deps
+# --------------------------------------------------------------------------- #
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # Build tools
+    build-essential git curl wget cmake pkg-config ninja-build \
+    # Python
+    python3-pip python3-dev \
+    # ROS2 extras
+    ros-humble-xacro \
+    ros-humble-joint-state-publisher \
+    ros-humble-joint-trajectory-controller \
+    ros-humble-ros2-control \
+    ros-humble-ros2-controllers \
+    # Media / video
+    ffmpeg libglib2.0-0 libegl1-mesa-dev \
+    # For xarm_ros2 build
+    python3-colcon-common-extensions \
+    && curl -LsSf https://astral.sh/uv/install.sh | sh \
+    && mv /root/.local/bin/uv /usr/local/bin/uv \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# --------------------------------------------------------------------------- #
+# xarm_ros2 — build from source into a ROS2 workspace
+# --------------------------------------------------------------------------- #
+WORKDIR /xarm_ws/src
+RUN git clone --depth 1 https://github.com/xArm-Developer/xarm_ros2.git \
+    && cd xarm_ros2 \
+    && git submodule update --init --depth 1
+
+WORKDIR /xarm_ws
+RUN bash -c "source /opt/ros/humble/setup.bash && \
+    colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release" \
+    && echo "source /xarm_ws/install/setup.bash" >> /root/.bashrc
+
+# --------------------------------------------------------------------------- #
+# LeRobot + SmolVLA
+# --------------------------------------------------------------------------- #
+WORKDIR /lerobot
+
+# Install torch from the correct wheel index first
+RUN uv pip install --system --no-cache \
+    --index-url "${TORCH_INDEX}" \
+    --extra-index-url https://pypi.org/simple \
+    "torch>=2.2.1,<2.11.0" \
+    "torchvision>=0.21.0,<0.26.0"
+
+# Copy project files and install
+COPY setup.py pyproject.toml README.md MANIFEST.in ./
+COPY src/ src/
+
+RUN uv pip install --system --no-cache ".[smolvla]"
+
+# Copy the rest (examples, docker scripts, etc.)
+COPY . .
+
+# --------------------------------------------------------------------------- #
+# Entrypoint — source both ROS2 workspaces then hand off to CMD
+# --------------------------------------------------------------------------- #
+COPY docker/ros2_entrypoint.sh /ros2_entrypoint.sh
+RUN chmod +x /ros2_entrypoint.sh
+
+ENTRYPOINT ["/ros2_entrypoint.sh"]
+CMD ["bash"]

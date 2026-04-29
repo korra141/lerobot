@@ -17,3 +17,4 @@
 from .config import RobotConfig
 from .robot import Robot
 from .utils import make_robot_from_config
+from .xarm5 import XArm5ROS2Config, XArm5ROS2
