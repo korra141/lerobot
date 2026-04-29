@@ -16,8 +16,8 @@
 xArm5 robot implementation backed by a ROS2 interface.
 
 Prerequisites:
-    source /opt/ros/humble/setup.bash
-    source ~/xarm_ros2_ws/install/setup.bash
+    source /opt/ros/jazzy/setup.bash
+    source ~/xarm_ros2/install/setup.bash
     pip install -e ".[smolvla]"
 
 Usage:
@@ -33,29 +33,27 @@ Usage:
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Any
 
 import numpy as np
 
+logger = logging.getLogger(__name__)
+
 from lerobot.types import RobotAction, RobotObservation
 
 from ..robot import Robot
 from .configuration_xarm5 import XArm5ROS2Config
 
-try:
-    import rclpy
-    from builtin_interfaces.msg import Duration
-    from control_msgs.action import GripperCommand
-    from rclpy.action import ActionClient
-    from rclpy.node import Node
-    from sensor_msgs.msg import Image, JointState
-    from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-
-    _rclpy_available = True
-except ImportError:
-    _rclpy_available = False
+import rclpy
+from builtin_interfaces.msg import Duration
+from control_msgs.action import GripperCommand
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from sensor_msgs.msg import Image, JointState
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 try:
     import rerun as rr
@@ -83,12 +81,6 @@ class XArm5ROS2(Robot):
     name = "xarm5_ros2"
 
     def __init__(self, config: XArm5ROS2Config):
-        if not _rclpy_available:
-            raise ImportError(
-                "rclpy is not available. Source your ROS2 workspace before running:\n"
-                "  source /opt/ros/humble/setup.bash\n"
-                "  source ~/xarm_ros2_ws/install/setup.bash"
-            )
         super().__init__(config)
         self.config = config
 
@@ -145,13 +137,15 @@ class XArm5ROS2(Robot):
 
         self._node = rclpy.create_node("lerobot_xarm5_ros2")
 
-        for cam_name, topic in self.config.camera_topics.items():
-            self._node.create_subscription(
-                Image,
-                topic,
-                lambda msg, n=cam_name: self._image_cb(msg, n),
-                10,
-            )
+        self._node.create_subscription(
+            Image, self.config.camera_topics["hand_image"], self._hand_image_cb, 10
+        )
+        self._node.create_subscription(
+            Image, self.config.camera_topics["image"], self._image_cb, 10
+        )
+        self._node.create_subscription(
+            Image, self.config.camera_topics["image2"], self._image2_cb, 10
+        )
         self._node.create_subscription(
             JointState,
             self.config.joint_state_topic,
@@ -177,18 +171,24 @@ class XArm5ROS2(Robot):
                     "Is the gripper driver running?"
                 )
 
-        # Wait until we receive at least one joint state before returning
-        deadline = time.time() + 5.0
+        # Wait until joints and all camera frames have arrived at least once
+        deadline = time.time() + 10.0
         while time.time() < deadline:
             with self._lock:
-                if self._latest_joints is not None:
-                    break
+                joints_ready = self._latest_joints is not None
+                missing_cams = [n for n, img in self._latest_images.items() if img is None]
+            if joints_ready and not missing_cams:
+                break
             time.sleep(0.05)
         else:
             self.disconnect()
+            missing = []
+            if not joints_ready:
+                missing.append(self.config.joint_state_topic)
+            missing.extend(self.config.camera_topics[n] for n in missing_cams)
             raise TimeoutError(
-                f"No messages received on {self.config.joint_state_topic} within 5 s. "
-                "Is xarm_ros2 running?"
+                f"No data received within 10 s on: {', '.join(missing)}. "
+                "Is xarm_ros2 running and are all cameras publishing?"
             )
 
         self._connected = True
@@ -245,6 +245,7 @@ class XArm5ROS2(Robot):
         # hw_to_dataset_features and build_dataset_frame.
         obs: dict = {name: float(val) for name, val in zip(self.config.state_names, state_vals)}
         obs.update(images)
+        logger.debug("state  | %s", "  ".join(f"{k}={obs[k]:.4f}" for k in self.config.state_names))
         return obs
 
     def send_action(self, action: RobotAction) -> RobotAction:
@@ -289,6 +290,10 @@ class XArm5ROS2(Robot):
         point.time_from_start = Duration(sec=sec, nanosec=nanosec)
         msg.points = [point]
 
+        logger.debug(
+            "model  | %s",
+            "  ".join(f"{n}={float(action[n]):.4f}" for n in self.config.action_names if n in action),
+        )
         self._cmd_pub.publish(msg)
 
         # Build the sent-action dict (flat, matching action_names).
@@ -307,21 +312,37 @@ class XArm5ROS2(Robot):
             self._gripper_client.send_goal_async(goal)
             sent[gripper_name] = gripper_val
 
+        logger.debug("robot  | %s", "  ".join(f"{k}={v:.4f}" for k, v in sent.items()))
         return sent
 
     # ---------------------------------------------------------------------- #
     # ROS2 callbacks (run in spin thread)
     # ---------------------------------------------------------------------- #
 
-    def _image_cb(self, msg: Any, name: str) -> None:
+    def _decode_image(self, msg: Any) -> np.ndarray:
         h, w = msg.height, msg.width
         img = np.frombuffer(msg.data, dtype=np.uint8).reshape(h, w, -1)
         if msg.encoding == "bgr8":
-            img = img[:, :, ::-1].copy()
-        else:
-            img = img[:, :, :3].copy()
+            return img[:, :, ::-1].copy()
+        return img[:, :, :3].copy()
+
+    def _hand_image_cb(self, msg: Any) -> None:
+        img = self._decode_image(msg)
+        print("inside hand image")
         with self._lock:
-            self._latest_images[name] = img
+            self._latest_images["hand_image"] = img
+
+    def _image_cb(self, msg: Any) -> None:
+        img = self._decode_image(msg)
+        print("inside image image")
+        with self._lock:
+            self._latest_images["image"] = img
+
+    def _image2_cb(self, msg: Any) -> None:
+        img = self._decode_image(msg)
+        print("inside iamge2 image")
+        with self._lock:
+            self._latest_images["image2"] = img
 
     def _joint_cb(self, msg: Any) -> None:
         name_to_pos = dict(zip(msg.name, msg.position))

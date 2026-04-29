@@ -22,7 +22,7 @@ from ..config import RobotConfig
 class XArm5ROS2Config(RobotConfig):
     # Joint names as published on /joint_states by xarm_ros2
     joint_names: list[str] = field(
-        default_factory=lambda: ["joint1", "joint2", "joint3", "joint4", "joint5"]
+        default_factory=lambda: ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
     )
 
     # Set to True if the xArm has a gripper attached
@@ -44,9 +44,9 @@ class XArm5ROS2Config(RobotConfig):
     # which expects CameraConfig objects with .width/.height/.fps attributes.
     camera_topics: dict[str, str] = field(
         default_factory=lambda: {
-            "hand_image": "/camera/hand/color/image_raw",
-            "image2": "/camera2/color/image_raw",
-            "image": "/camera/color/image_raw",
+        "hand_image": "/camera/color/image_raw",
+        "image": "/cam1/image_raw",
+        "image2": "/cam2/image_raw",
         }
     )
 
@@ -56,7 +56,7 @@ class XArm5ROS2Config(RobotConfig):
 
     # ROS2 topic names
     joint_state_topic: str = "/joint_states"
-    command_topic: str = "/xarm/joint_commands"
+    command_topic: str = "/xarm6_traj_controller/joint_trajectory"
 
     # Safety: maximum allowed joint delta per step (radians). None = no limit.
     max_relative_target: float | None = 0.1
